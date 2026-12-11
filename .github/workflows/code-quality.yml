@@ -1,0 +1,38 @@
+name: Code Quality
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+jobs:
+  # Keep the check-run name aligned with dependabot-auto-merge.yml, which
+  # waits for the required "build" check before merging and deleting a branch.
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Verify Tracked Files
+        shell: bash
+        run: |
+          test -n "$(git ls-files)"
+
+          while IFS= read -r file; do
+            [ -s "$file" ] || {
+              echo "Empty tracked file: $file"
+              exit 1
+            }
+          done < <(
+            git ls-files \
+              '*.html' \
+              '*.css' \
+              '*.js' \
+              '*.json' \
+              '*.md' \
+              '*.yml' \
+              '*.yaml'
+          )
