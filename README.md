@@ -55,3 +55,16 @@ text on a white background keeps strong contrast. The layout uses one column and
 real headings and lists for screen readers, with inline styles for email clients.
 A plain-text alternative preserves the same details for clients without HTML.
 Commit messages, names, and paths are escaped before rendering as HTML.
+
+## Repository alerts
+
+The private Dev Tools workflow on main calls the shared alert sender with a
+batch of repository names, event types and numeric references. The sender
+uses the caller's existing Gmail settings. It constructs GitHub links from
+validated fields and never checks out a pull request. Preview mode validates
+the settings and message without contacting Gmail.
+
+After editing the sender, regenerate the workflow with
+`python3 scripts/make_attention_workflow.py` and run
+`python3 -m unittest discover -s scripts`. Update the pinned caller reference
+after publishing a new revision.

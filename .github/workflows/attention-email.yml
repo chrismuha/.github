@@ -1,0 +1,122 @@
+name: Shared repository alerts
+on:
+  workflow_call:
+    inputs:
+      rows:
+        type: string
+        required: true
+      preview:
+        type: boolean
+        default: true
+    secrets:
+      GMAIL_APP_PASSWORD:
+        required: true
+
+permissions: {}
+jobs:
+  email:
+    if: github.repository == 'chrismuha/mcr-dev-tools' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate and deliver repository alerts
+        shell: python
+        env:
+          ALERT_ROWS: ${{ inputs.rows }}
+          PREVIEW: ${{ inputs.preview }}
+          MAIL_FROM: ${{ vars.COMMIT_EMAIL_FROM }}
+          MAIL_TO: ${{ vars.COMMIT_EMAIL_TO }}
+          MAIL_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+        run: |
+          import smtplib, ssl, time
+          def send_message(message, env):
+              """Retry only connection/authentication disconnects, never message submission."""
+              for attempt in range(3):
+                  smtp = None
+                  try:
+                      if attempt < 2:
+                          smtp = smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=30,
+                                                  context=ssl.create_default_context())
+                      else:
+                          smtp = smtplib.SMTP('smtp.gmail.com', 587, timeout=30)
+                          smtp.ehlo()
+                          smtp.starttls(context=ssl.create_default_context())
+                          smtp.ehlo()
+                      # Use challenge/response after a dropped initial-response login.
+                      smtp.login(env['MAIL_FROM'], env['MAIL_PASSWORD'],
+                                 initial_response_ok=(attempt == 0))
+                  except (smtplib.SMTPServerDisconnected, TimeoutError, ConnectionError):
+                      if smtp is not None:
+                          smtp.close()
+                      if attempt == 2:
+                          raise RuntimeError('Gmail disconnected before message submission after 3 attempts; '
+                                             'check Google account security and SMTP access. No message was submitted.') from None
+                      print(f'Gmail disconnected before submission; reconnecting (attempt {attempt + 2}/3).')
+                      time.sleep(15 * (attempt + 1))
+                      continue
+                  except BaseException:
+                      if smtp is not None:
+                          smtp.close()
+                      raise
+                  try:
+                      # A disconnect here has uncertain delivery: retrying could duplicate mail.
+                      smtp.send_message(message)
+                  finally:
+                      smtp.close()
+                  return
+
+
+          """Build fixed GitHub links without trusting PR text, URLs or recipient inputs."""
+          from email.message import EmailMessage
+          import json
+          import os
+          import re
+
+          KINDS = {
+              "review": ("Dependency needs review", "pull"),
+              "blocked": ("Dependency needs review", "actions/runs"),
+              "quality": ("Code Quality failed", "actions/runs"),
+              "merge": ("Automatic merge failed", "actions/runs"),
+              "security": ("Security alert needs attention", "security/dependabot"),
+              "update": ("Dependabot update failed", "actions/runs"),
+              "repair": ("Security repair failed", "actions/runs"),
+          }
+
+
+          def build_alert(env):
+              rows = json.loads(env["ALERT_ROWS"])
+              if not isinstance(rows, list) or not 1 <= len(rows) <= 100:
+                  raise ValueError("Invalid batch size")
+              lines = []
+              for row in rows:
+                  if not isinstance(row, list) or len(row) != 3:
+                      raise ValueError("Invalid entry")
+                  repo, kind, number = row
+                  if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", repo) or repo in (".", ".."):
+                      raise ValueError("Invalid repository")
+                  if type(number) is not int or number <= 0:
+                      raise ValueError("Invalid reference")
+                  title, path = KINDS[kind]
+                  lines.append(f"{repo} - {title}\nhttps://github.com/chrismuha/{repo}/{path}/{number}")
+              msg = EmailMessage()
+              msg["From"] = env["MAIL_FROM"]
+              msg["To"] = env["MAIL_TO"]
+              msg["Subject"] = "[GitHub] " + (lines[0].splitlines()[0] if len(lines) == 1
+                                            else f"{len(lines)} items need attention")
+              msg.set_content("\n\n".join(lines))
+              return msg
+
+
+          def deliver(env, send):
+              if not all(env.get(k) for k in ("MAIL_FROM", "MAIL_TO", "MAIL_PASSWORD")):
+                  raise RuntimeError("Email settings unavailable")
+              message = build_alert(env)
+              if env["PREVIEW"] == "true":
+                  print("Settings present and message validated. No email sent.")
+              elif env["PREVIEW"] == "false":
+                  send(message, env)
+                  print("Gmail accepted the notification.")
+              else:
+                  raise ValueError("Invalid preview selection")
+
+          deliver(os.environ, send_message)
