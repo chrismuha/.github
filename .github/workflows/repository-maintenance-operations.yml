@@ -1,0 +1,111 @@
+name: Repository maintenance operations
+on:
+  workflow_call:
+permissions:
+  actions: write
+  contents: write
+  pull-requests: read
+concurrency:
+  group: repository-maintenance-${{ github.repository }}-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: false
+jobs:
+  operate:
+    if: github.repository_owner == 'chrismuha' && ((github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.user.login == 'dependabot[bot]') || (github.event_name == 'issue_comment' && github.event.action == 'created' && github.event.issue.pull_request && startsWith(github.event.comment.body, '/repository-maintenance ')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Run narrowly scoped maintenance operation
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            // maintenance-handler-start
+            const handler = async ({ github, context, core }) => {
+              const { owner, repo } = context.repo;
+              if (owner !== 'chrismuha') throw new Error('Repository is outside the authorized account');
+              const event = context.payload;
+              const automatic = context.eventName === 'pull_request' && event.action === 'closed';
+              let command, expected;
+              if (automatic) {
+                command = 'cleanup';
+                expected = event.pull_request?.head?.sha;
+              } else {
+                if (context.eventName !== 'issue_comment' || event.action !== 'created' || !event.issue?.pull_request) return;
+                const match = String(event.comment?.body || '').trim().match(/^\/repository-maintenance (inspect|cleanup|refresh)(?: ([a-f0-9]{40}))?$/);
+                if (!match) return;
+                const author = event.comment.user?.login;
+                if (!author || author !== context.actor || event.comment.user?.type !== 'User') throw new Error('A human maintainer must request this operation');
+                const permission = (await github.rest.repos.getCollaboratorPermissionLevel({ owner, repo, username: author })).data.permission;
+                if (!['admin', 'maintain'].includes(permission)) throw new Error('Administrator or maintainer permission is required');
+                [, command, expected] = match;
+              }
+              const number = automatic ? event.pull_request.number : event.issue.number;
+              const pr = (await github.rest.pulls.get({ owner, repo, pull_number: number })).data;
+              const report = async value => {
+                const text = `Repository maintenance: ${value}`;
+                core.info(text);
+                await core.summary.addRaw(text).write();
+                return text;
+              };
+              if (command === 'inspect') {
+                const metadata = (await github.rest.repos.get({ owner, repo })).data;
+                const branch = metadata.default_branch;
+                const data = await github.graphql(`query($owner:String!,$repo:String!,$branch:String!){repository(owner:$owner,name:$repo){ref(qualifiedName:$branch){branchProtectionRule{requiresApprovingReviews requiredApprovingReviewCount requiresStatusChecks requiresStrictStatusChecks requiredStatusCheckContexts isAdminEnforced requiresCodeOwnerReviews requiresConversationResolution requiresCommitSignatures requiresLinearHistory}}}}`, { owner, repo, branch: `refs/heads/${branch}` });
+                const rules = await github.paginate('GET /repos/{owner}/{repo}/rules/branches/{branch}', { owner, repo, branch });
+                return report(JSON.stringify({ repository: `${owner}/${repo}`, branch, classicProtection: data.repository.ref?.branchProtectionRule ?? null, rulesets: rules }));
+              }
+              if (!/^[a-f0-9]{40}$/.test(expected || '')) throw new Error('An exact reviewed head SHA is required');
+              if (pr.user?.login !== 'dependabot[bot]' || pr.head?.repo?.full_name !== `${owner}/${repo}` || !pr.head.ref.startsWith('dependabot/')) {
+                if (automatic) return;
+                throw new Error('Only same-repository Dependabot PR branches are supported');
+              }
+              if (pr.head.sha !== expected) throw new Error('PR head changed; inspect the current head before retrying');
+              const metadata = (await github.rest.repos.get({ owner, repo })).data;
+              const branch = pr.head.ref;
+              if (branch === metadata.default_branch || branch === 'main') throw new Error('Default and main branches are protected from maintenance');
+              let remote;
+              try {
+                remote = (await github.rest.repos.getBranch({ owner, repo, branch })).data;
+              } catch (error) {
+                if (error.status === 404 && command === 'cleanup' && pr.state === 'closed') return report(`PR #${number}: branch already absent`);
+                throw error;
+              }
+              if (remote.protected || remote.commit.sha !== expected) throw new Error('Branch is protected or contains unreviewed commits');
+              if (command === 'refresh') {
+                if (pr.state !== 'open' || pr.draft) throw new Error('Only open, ready Dependabot PRs can be refreshed');
+                const baseBefore = (await github.rest.repos.getBranch({ owner, repo, branch: pr.base.ref })).data.commit.sha;
+                // A GITHUB_TOKEN update does not trigger ordinary push/PR workflows. Dispatch CI explicitly.
+                if (baseBefore !== pr.base.sha || pr.mergeable_state === 'behind') {
+                  await github.rest.pulls.updateBranch({ owner, repo, pull_number: number, expected_head_sha: expected });
+                } else {
+                  const comparison = (await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${baseBefore}...${expected}` })).data;
+                  if (comparison.behind_by > 0) await github.rest.pulls.updateBranch({ owner, repo, pull_number: number, expected_head_sha: expected });
+                }
+                let updated;
+                for (let attempt = 0; attempt < 12; attempt++) {
+                  updated = (await github.rest.pulls.get({ owner, repo, pull_number: number })).data;
+                  const comparison = (await github.rest.repos.compareCommitsWithBasehead({ owner, repo, basehead: `${baseBefore}...${updated.head.sha}` })).data;
+                  if (comparison.behind_by === 0) break;
+                  if (attempt === 11) throw new Error('Branch update is still pending; inspect before retrying');
+                  await new Promise(resolve => setTimeout(resolve, 2000));
+                }
+                if (updated.state !== 'open') throw new Error('PR state changed during refresh');
+                await github.rest.actions.createWorkflowDispatch({ owner, repo, workflow_id: 'code-quality.yml', ref: branch });
+                return report(`PR #${number}: refreshed to ${updated.head.sha}; fresh Code Quality requested. Review this exact head and all dependency changes, and wait for required checks before merging. This operation does not merge or approve the PR.`);
+              }
+              if (command !== 'cleanup' || pr.state !== 'closed') throw new Error('Cleanup requires a resolved or closed Dependabot PR');
+              const open = await github.paginate(github.rest.pulls.list, { owner, repo, state: 'open', head: `${owner}:${branch}`, per_page: 100 });
+              if (open.length) throw new Error('Another open PR still uses this branch');
+              const current = (await github.rest.git.getRef({ owner, repo, ref: `heads/${branch}` })).data;
+              if (current.object.sha !== expected) throw new Error('Branch changed immediately before cleanup');
+              await github.rest.git.deleteRef({ owner, repo, ref: `heads/${branch}` });
+              try {
+                await github.rest.git.getRef({ owner, repo, ref: `heads/${branch}` });
+              } catch (error) {
+                if (error.status === 404) return report(`PR #${number}: deleted ${branch}; verified absent. PR history remains available.`);
+                throw error;
+              }
+              throw new Error('Branch deletion could not be verified');
+            };
+            // maintenance-handler-end
+            await handler({ github, context, core });
