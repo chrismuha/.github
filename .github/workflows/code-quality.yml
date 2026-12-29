@@ -36,3 +36,6 @@ jobs:
               '*.yml' \
               '*.yaml'
           )
+
+      - name: Test repository maintenance safeguards
+        run: node --test scripts/repository-maintenance.test.cjs
