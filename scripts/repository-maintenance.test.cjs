@@ -88,3 +88,8 @@ test('inspect uses GraphQL classic protections and paginated rulesets', async ()
 test('workflow executes only the pinned trusted handler without caller checkout', () => {
   assert.match(workflow, /workflow_call:/); assert.match(workflow, /actions\/github-script@[a-f0-9]{40}/); assert.doesNotMatch(workflow, /actions\/checkout|pull_request_target|secrets: inherit/);
 });
+
+test('refresh has explicit pull-request, contents, and Actions write permissions', () => {
+  const permissions = workflow.split('permissions:\n')[1].split('concurrency:')[0];
+  for (const resource of ['actions', 'contents', 'pull-requests']) assert.match(permissions, new RegExp('  ' + resource + ': write'));
+});
